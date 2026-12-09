@@ -215,11 +215,38 @@ object MusicCommandParser {
             )
         }
 
-        // 3. Check for Search & Play commands
+        // 3. Protección contra reproducción accidental de charlas cotidianas
+        val convMatch = ConversationalSpeechGuard.check(stripped)
+        if (convMatch != null) {
+            return MusicParsedCommand(
+                action = "conversacion",
+                searchQuery = "",
+                isMediaControl = false,
+                controlType = MediaControlType.UNKNOWN,
+                intent = "CONVERSATIONAL_REPLY",
+                confidence = 0.99f,
+                rawText = text
+            )
+        }
+
+        // 4. Check for Search & Play commands
         val playMatcher = PLAY_ACTION_REGEX.matcher(stripped)
         if (playMatcher.matches()) {
             val fullQuery = playMatcher.group(1)?.trim() ?: ""
             val (track, artist, album, genre) = extractEntities(fullQuery)
+
+            val convQueryMatch = ConversationalSpeechGuard.check(fullQuery, hasExplicitArtist = artist != null)
+            if (convQueryMatch != null) {
+                return MusicParsedCommand(
+                    action = "conversacion",
+                    searchQuery = "",
+                    isMediaControl = false,
+                    controlType = MediaControlType.UNKNOWN,
+                    intent = "CONVERSATIONAL_REPLY",
+                    confidence = 0.99f,
+                    rawText = text
+                )
+            }
 
             val normalizedAction = when {
                 stripped.startsWith("play", ignoreCase = true) -> "play"

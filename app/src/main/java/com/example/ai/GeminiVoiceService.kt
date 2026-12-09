@@ -220,6 +220,7 @@ object GeminiVoiceService {
             4. CONVERSATIONAL & MOOD REQUESTS: Only interpret conceptually when the user explicitly asks for recommendations, moods, eras, or categories (e.g. 'algo parecido a rock de los 80', 'música tranquila para estudiar').
             5. CLEAN QUERIES: Strip wake words ('$configuredWakeWord', 'oye', 'hey'), prefixes ('pon', 'reproduce', 'busca', 'play', 'put on', 'listen to').
             6. MEDIA CONTROLS: Recognize PAUSE, RESUME, NEXT_TRACK, PREV_TRACK, STOP, VOLUME_UP, VOLUME_DOWN, VOLUME_SET (0-15), MUTE, REPEAT_TRACK.
+            7. CONVERSATIONAL SPEECH / EVERYDAY QUESTIONS (e.g. 'qué hora es', 'vamos a comer', 'dónde estás', 'gracias', 'hola'): If the speech is everyday conversation, chat, or questions without asking for a specific song/artist, NEVER search YouTube or invent a song. Return intent 'CONVERSATION', songQuery '', and friendly Spanish spokenFeedback answering or greeting the user (e.g. for time, tell the time; for 'vamos a comer', say '¡Buen provecho! ¿Qué música deseas escuchar?').
             
             Strict JSON format:
             {"intent":"SEARCH_AND_PLAY","songQuery":"Artist - Title","volumeLevel":null,"spokenFeedback":"Reproduciendo Artist - Title","confidence":0.99}
@@ -309,6 +310,9 @@ object GeminiVoiceService {
                     "NEXT_TRACK" -> VoiceCommand.NextTrack
                     "PREV_TRACK" -> VoiceCommand.PreviousTrack
                     "REPEAT_TRACK" -> VoiceCommand.RepeatTrack
+                    "CONVERSATION", "CONVERSATIONAL_REPLY" -> VoiceCommand.ConversationalReply(
+                        spokenFeedback.ifBlank { "Te escucho. Dime qué canción o artista deseas reproducir." }
+                    )
                     else -> VoiceCommand.None
                 }
 

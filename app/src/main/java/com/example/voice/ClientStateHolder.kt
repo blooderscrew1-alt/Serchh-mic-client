@@ -114,6 +114,9 @@ object ClientStateHolder {
     private val _state = MutableStateFlow(ClientUiState())
     val state: StateFlow<ClientUiState> = _state.asStateFlow()
 
+    @Volatile
+    var userExplicitlyPaused: Boolean = false
+
     fun updateState(transform: (ClientUiState) -> ClientUiState) {
         _state.value = transform(_state.value)
     }

@@ -159,16 +159,32 @@ object QrCodePairingHelper {
     }
 
     /**
+     * Generates a crisp Bitmap containing the pairing QR code.
+     * Does not time out or expire.
+     */
+    fun generateQrCodeBitmap(content: String, size: Int = 512): android.graphics.Bitmap? {
+        return try {
+            val barcodeEncoder = com.journeyapps.barcodescanner.BarcodeEncoder()
+            barcodeEncoder.encodeBitmap(content, com.google.zxing.BarcodeFormat.QR_CODE, size, size)
+        } catch (e: Exception) {
+            Log.e(TAG, "Error generating QR code bitmap: ${e.message}", e)
+            null
+        }
+    }
+
+    /**
      * Returns default ScanOptions for ZXing Embedded QR Scanner.
+     * Guaranteed to never dismiss or disappear on its own.
      */
     fun createScanOptions(): ScanOptions {
         return ScanOptions().apply {
             setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-            setPrompt("Apunta con la cámara al código QR de la PC para vincular")
+            setPrompt("Apunta con la cámara al código QR de la PC para vincular (Permanece activo)")
             setCameraId(0)
             setBeepEnabled(true)
             setBarcodeImageEnabled(false)
-            setOrientationLocked(false)
+            setOrientationLocked(true) // Crucial: Locks orientation so tilting phone doesn't dismiss scanner
+            setTimeout(0L) // Crucial: No timeout (scanner will NEVER disappear on its own)
         }
     }
 }

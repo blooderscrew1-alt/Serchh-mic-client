@@ -244,7 +244,7 @@ class RemoteMicForegroundService : Service() {
     }
 
     // Safety Watchdog to prevent SpeechRecognizer from hanging indefinitely
-    private val WATCHDOG_TIMEOUT_MS = 20000L
+    private val WATCHDOG_TIMEOUT_MS = 10000L
     private val watchdogRunnable = Runnable {
         if (isListeningLoopActive && !isManualPushToTalk && !isWakeWordActiveWindow) {
             Log.w(TAG, "Watchdog triggered: restarting stalled SpeechRecognizer session")
@@ -252,8 +252,47 @@ class RemoteMicForegroundService : Service() {
                 speechRecognizer?.cancel()
             } catch (_: Exception) {}
             isCurrentlyRecognizing = false
+            isReadyForSpeechReceived = false
             startSpeechRecognitionSafely()
         }
+    }
+
+    // Startup / Readiness Watchdog to ensure SpeechRecognizer enters onReadyForSpeech immediately without stalls
+    @Volatile
+    private var isReadyForSpeechReceived = false
+    @Volatile
+    private var isStartingRecognition = false
+    private var pendingStartRunnable: Runnable? = null
+
+    private val READINESS_TIMEOUT_MS = 6500L
+    private val readinessWatchdogRunnable = Runnable {
+        if (isListeningLoopActive && !isManualPushToTalk && !isWakeWordActiveWindow && !isReadyForSpeechReceived) {
+            Log.w(TAG, "Readiness watchdog: onReadyForSpeech was not received within 6.5s. Automatically recovering session...")
+            ClientStateHolder.addLog("🔄 Sincronizando motor de voz en arranque...")
+            try {
+                speechRecognizer?.cancel()
+                speechRecognizer?.destroy()
+            } catch (_: Exception) {}
+            speechRecognizer = null
+            isCurrentlyRecognizing = false
+            isStartingRecognition = false
+            isReadyForSpeechReceived = false
+            mainHandler.postDelayed({
+                if (isListeningLoopActive && !isManualPushToTalk) {
+                    initSpeechRecognizer()
+                    startSpeechRecognitionSafely()
+                }
+            }, 200L)
+        }
+    }
+
+    private fun scheduleReadinessWatchdog() {
+        mainHandler.removeCallbacks(readinessWatchdogRunnable)
+        mainHandler.postDelayed(readinessWatchdogRunnable, READINESS_TIMEOUT_MS)
+    }
+
+    private fun cancelReadinessWatchdog() {
+        mainHandler.removeCallbacks(readinessWatchdogRunnable)
     }
 
     // Periodic Auto-Refresh / Keep-Alive cycle to prevent memory leaks and speech recognition lags over hours of use
@@ -340,14 +379,30 @@ class RemoteMicForegroundService : Service() {
                 performEngineAutoRefresh("Refresco manual de optimización")
                 return START_STICKY
             }
+            ACTION_ENSURE_LISTENING -> {
+                startForegroundWithMicrophoneType()
+                isListeningLoopActive = true
+                isManualPushToTalk = false
+                applyBeepSuppression(true)
+                if (speechRecognizer == null || (!isCurrentlyRecognizing && !isStartingRecognition)) {
+                    Log.i(TAG, "ACTION_ENSURE_LISTENING: Starting speech recognition session")
+                    mainHandler.post {
+                        if (speechRecognizer == null) {
+                            initSpeechRecognizer()
+                        }
+                        startSpeechRecognitionSafely()
+                    }
+                }
+                return START_STICKY
+            }
         }
 
         startForegroundWithMicrophoneType()
         isListeningLoopActive = true
         isManualPushToTalk = false
         isWakeWordActiveWindow = false
+        isProcessingCommand = false
         applyBeepSuppression(true)
-        resetRecognizerDiagnostics()
 
         val standbyMsg = if (settings.directCommandsEnabled) {
             "🎤 Escuchando... ('${settings.wakeWord}' o comandos directos)"
@@ -370,10 +425,25 @@ class RemoteMicForegroundService : Service() {
 
         scheduleNextAutoRefresh()
 
-        mainHandler.post {
-            initSpeechRecognizer()
-            startSpeechRecognitionSafely()
+        // If recognizer is already healthy and listening, avoid disrupting the session
+        if (speechRecognizer != null && isCurrentlyRecognizing) {
+            Log.i(TAG, "SpeechRecognizer is already active and recognizing, preserving session")
+            return START_STICKY
         }
+
+        resetRecognizerDiagnostics()
+
+        pendingStartRunnable?.let { mainHandler.removeCallbacks(it) }
+        val startRunnable = Runnable {
+            if (isListeningLoopActive && !isManualPushToTalk) {
+                if (speechRecognizer == null) {
+                    initSpeechRecognizer()
+                }
+                startSpeechRecognitionSafely()
+            }
+        }
+        pendingStartRunnable = startRunnable
+        mainHandler.postDelayed(startRunnable, 200L)
 
         return START_STICKY
     }
@@ -665,40 +735,14 @@ class RemoteMicForegroundService : Service() {
             else -> "es-ES"
         }
 
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+        return Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 6)
-            putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, applicationContext.packageName)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
+            putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, primaryLanguage)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, primaryLanguage)
         }
-
-        if (recognizerProfile == 0) {
-            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, primaryLanguage)
-            when (langMode) {
-                "en" -> intent.putExtra(
-                    "android.speech.extra.EXTRA_ADDITIONAL_LANGUAGES",
-                    arrayOf("en-US", "en-GB")
-                )
-                "es" -> intent.putExtra(
-                    "android.speech.extra.EXTRA_ADDITIONAL_LANGUAGES",
-                    arrayOf("es-419", "es-ES", "es-US", "es-MX")
-                )
-                else -> intent.putExtra(
-                    "android.speech.extra.EXTRA_ADDITIONAL_LANGUAGES",
-                    arrayOf("es-419", "es-US", "es-MX", "en-US")
-                )
-            }
-            intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
-            intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1000L)
-            intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 500L)
-        }
-
-        if (recognizerProfile >= 2) {
-            intent.putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
-        }
-
-        return intent
     }
 
     /**
@@ -758,10 +802,16 @@ class RemoteMicForegroundService : Service() {
 
     private fun initSpeechRecognizer() {
         try {
-            speechRecognizer?.destroy()
-            speechRecognizer = null
+            if (speechRecognizer != null) {
+                try {
+                    speechRecognizer?.setRecognitionListener(null)
+                    speechRecognizer?.cancel()
+                    speechRecognizer?.destroy()
+                } catch (_: Exception) {}
+                speechRecognizer = null
+            }
 
-            if (!SpeechRecognizer.isRecognitionAvailable(applicationContext)) {
+            if (!SpeechRecognizer.isRecognitionAvailable(this)) {
                 ClientStateHolder.setMicState(
                     ClientMicState.COMMAND_ERROR,
                     "Reconocedor de voz no disponible en el sistema"
@@ -776,38 +826,42 @@ class RemoteMicForegroundService : Service() {
                 return
             }
 
-            val services = listRecognitionServices()
-            val chosen = if (preferPreferredRecognizer) pickPreferredRecognizerComponent(services) else null
-            val availableList = if (services.isEmpty()) {
-                "no enumerables"
-            } else {
-                services.joinToString(", ") { it.packageName }
+            var created: SpeechRecognizer? = null
+            // Prioritize system default SpeechRecognizer (official and reliable on all OEMs)
+            try {
+                created = SpeechRecognizer.createSpeechRecognizer(this)
+                recognizerComponent = null
+                recognizerEngineLabel = "predeterminado del sistema"
+            } catch (e: Exception) {
+                Log.w(TAG, "Default SpeechRecognizer failed: ${e.message}")
             }
 
-            var created: SpeechRecognizer? = null
-            if (chosen != null) {
-                try {
-                    created = SpeechRecognizer.createSpeechRecognizer(applicationContext, chosen)
-                    recognizerComponent = chosen
-                    recognizerEngineLabel = chosen.packageName
-                } catch (e: Exception) {
-                    Log.w(TAG, "No se pudo usar el motor ${chosen.packageName}: ${e.message}")
-                    created = null
+            // Fallback to explicit services only if system default fails
+            if (created == null) {
+                val services = listRecognitionServices()
+                val chosen = services.firstOrNull { it.packageName == "com.google.android.googlequicksearchbox" }
+                    ?: services.firstOrNull()
+                if (chosen != null) {
+                    try {
+                        created = SpeechRecognizer.createSpeechRecognizer(this, chosen)
+                        recognizerComponent = chosen
+                        recognizerEngineLabel = chosen.packageName
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Explicit SpeechRecognizer failed: ${e.message}", e)
+                    }
                 }
             }
 
-            if (created == null) {
-                recognizerComponent = null
-                recognizerEngineLabel = services.firstOrNull()?.packageName ?: "predeterminado del sistema"
-                created = SpeechRecognizer.createSpeechRecognizer(applicationContext)
+            if (created != null) {
+                speechRecognizer = created.apply { setRecognitionListener(createRecognitionListener()) }
+                scheduleEngineHealthCheck()
+                val engineMsg = "🎙️ Motor de voz en uso: $recognizerEngineLabel"
+                Log.i(TAG, engineMsg)
+                ClientStateHolder.addLog(engineMsg)
+            } else {
+                Log.e(TAG, "Could not create SpeechRecognizer instance")
+                ClientStateHolder.addLog("⚠️ No se pudo inicializar el reconocedor de voz", isError = true)
             }
-
-            speechRecognizer = created.apply { setRecognitionListener(createRecognitionListener()) }
-            scheduleEngineHealthCheck()
-
-            val engineMsg = "🎙️ Motor de voz en uso: $recognizerEngineLabel (disponibles: $availableList)"
-            Log.i(TAG, engineMsg)
-            ClientStateHolder.addLog(engineMsg)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to create SpeechRecognizer", e)
         }
@@ -860,6 +914,11 @@ class RemoteMicForegroundService : Service() {
 
     private fun startSpeechRecognitionSafely() {
         if (!isListeningLoopActive && !isManualPushToTalk) return
+        if (isStartingRecognition) {
+            Log.d(TAG, "startSpeechRecognitionSafely already in progress, skipping duplicate call")
+            return
+        }
+        isStartingRecognition = true
 
         Log.i(TAG, "VOICE_STATE: WAKE_LISTENING")
         Log.i(TAG, "MIC_OWNER: SpeechRecognizer")
@@ -868,38 +927,52 @@ class RemoteMicForegroundService : Service() {
             if (speechRecognizer == null) {
                 initSpeechRecognizer()
             }
+            if (speechRecognizer == null) {
+                Log.w(TAG, "SpeechRecognizer is null after init, aborting startSpeechRecognitionSafely")
+                isStartingRecognition = false
+                isCurrentlyRecognizing = false
+                cancelReadinessWatchdog()
+                return
+            }
 
-            try {
-                speechRecognizer?.cancel()
-            } catch (_: Exception) {}
+            // Only cancel if there was an active ongoing recognition
+            if (isCurrentlyRecognizing) {
+                try {
+                    speechRecognizer?.cancel()
+                } catch (_: Exception) {}
+                isCurrentlyRecognizing = false
+            }
 
-            // Intención adaptativa: si el motor falla de forma persistente en este
-            // dispositivo, se simplifica automáticamente (ver escalateRecognizerProfile).
             val intent = buildRecognizerIntent()
             recognizerListeningSince = System.currentTimeMillis()
 
             resetWatchdog()
-            isCurrentlyRecognizing = true
-            // FIX PTT: Android 12+ a veces IGNORA startListening() inmediato tras cancel()
-            // (carrera interna del motor): el usuario mantiene presionado y nunca escucha.
-            // Dar ~80ms para que el motor libere la sesion anterior antes de arrancar.
+            isReadyForSpeechReceived = false
+            scheduleReadinessWatchdog()
+
             mainHandler.postDelayed({
+                isStartingRecognition = false
                 if (!isListeningLoopActive && !isManualPushToTalk) {
                     isCurrentlyRecognizing = false
+                    cancelReadinessWatchdog()
                     return@postDelayed
                 }
                 try {
+                    isCurrentlyRecognizing = true
                     speechRecognizer?.startListening(intent)
                 } catch (e: Exception) {
                     Log.e(TAG, "Error starting speech recognition (delayed)", e)
                     isCurrentlyRecognizing = false
-                    scheduleNextRecognition(400L)
+                    cancelReadinessWatchdog()
+                    scheduleNextRecognition(350L)
                 }
             }, 80L)
         } catch (e: Exception) {
+            isStartingRecognition = false
             Log.e(TAG, "Error starting speech recognition", e)
             isCurrentlyRecognizing = false
-            scheduleNextRecognition(400L)
+            cancelReadinessWatchdog()
+            scheduleNextRecognition(350L)
         }
     }
 
@@ -934,6 +1007,9 @@ class RemoteMicForegroundService : Service() {
         return object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {
                 isCurrentlyRecognizing = true
+                isStartingRecognition = false
+                isReadyForSpeechReceived = true
+                cancelReadinessWatchdog()
                 resetWatchdog()
 
                 if (isWakeWordActiveWindow && System.currentTimeMillis() < wakeWordWindowExpiryTime) {
@@ -960,6 +1036,8 @@ class RemoteMicForegroundService : Service() {
             }
 
             override fun onBeginningOfSpeech() {
+                isReadyForSpeechReceived = true
+                cancelReadinessWatchdog()
                 resetWatchdog()
                 if (isWakeWordActiveWindow) {
                     val extensionMs = maxOf(settings.wakeWindowSeconds * 1000L, 6000L)
@@ -978,6 +1056,8 @@ class RemoteMicForegroundService : Service() {
 
             override fun onRmsChanged(rmsdB: Float) {
                 if (rmsdB > 0.5f) {
+                    isReadyForSpeechReceived = true
+                    cancelReadinessWatchdog()
                     resetWatchdog()
                 }
                 // Señal de que el micrófono está captando sonido de verdad (la onda se mueve)
@@ -989,7 +1069,10 @@ class RemoteMicForegroundService : Service() {
                 ClientStateHolder.setRms(normalized)
             }
 
-            override fun onBufferReceived(buffer: ByteArray?) {}
+            override fun onBufferReceived(buffer: ByteArray?) {
+                isReadyForSpeechReceived = true
+                cancelReadinessWatchdog()
+            }
 
             override fun onEndOfSpeech() {
                 if (isManualPushToTalk || isWakeWordActiveWindow) {
@@ -999,6 +1082,9 @@ class RemoteMicForegroundService : Service() {
 
             override fun onError(error: Int) {
                 isCurrentlyRecognizing = false
+                isStartingRecognition = false
+                isReadyForSpeechReceived = false
+                cancelReadinessWatchdog()
                 resetWatchdog()
 
                 // If user is STILL holding the manual PTT button, DO NOT ABORT! Seamlessly restart recognition so user's speech isn't cut off
@@ -1077,13 +1163,49 @@ class RemoteMicForegroundService : Service() {
                 }
 
                 if (isListeningLoopActive) {
-                    // Backoff progresivo: no martillear el motor con reinicios de 80 ms
-                    // cuando está devolviendo errores reales.
-                    val retryDelay = if (isSilenceEnd) 80L else (200L * recognizerFailureStreak.coerceAtLeast(1)).coerceAtMost(2500L)
-                    if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY || error == SpeechRecognizer.ERROR_CLIENT) {
+                    if (isSilenceEnd) {
+                        scheduleNextRecognition(100L)
+                    } else if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) {
+                        try {
+                            speechRecognizer?.cancel()
+                            speechRecognizer?.destroy()
+                        } catch (_: Exception) {}
+                        speechRecognizer = null
+                        isCurrentlyRecognizing = false
+                        isStartingRecognition = false
                         initSpeechRecognizer()
-                        scheduleNextRecognition(maxOf(300L, retryDelay))
+                        scheduleNextRecognition(350L)
+                    } else if (error == SpeechRecognizer.ERROR_CLIENT) {
+                        recognizerFailureStreak++
+                        if (recognizerFailureStreak >= 2) {
+                            recognizerFailureStreak = 0
+                            Log.w(TAG, "Persistent ERROR_CLIENT detected. Re-creating SpeechRecognizer instance...")
+                            try {
+                                speechRecognizer?.cancel()
+                                speechRecognizer?.destroy()
+                            } catch (_: Exception) {}
+                            speechRecognizer = null
+                            isCurrentlyRecognizing = false
+                            isStartingRecognition = false
+                            initSpeechRecognizer()
+                            scheduleNextRecognition(500L)
+                        } else {
+                            scheduleNextRecognition(250L)
+                        }
                     } else {
+                        recognizerFailureStreak++
+                        if (recognizerFailureStreak >= 3) {
+                            recognizerFailureStreak = 0
+                            try {
+                                speechRecognizer?.cancel()
+                                speechRecognizer?.destroy()
+                            } catch (_: Exception) {}
+                            speechRecognizer = null
+                            isCurrentlyRecognizing = false
+                            isStartingRecognition = false
+                            initSpeechRecognizer()
+                        }
+                        val retryDelay = (200L * recognizerFailureStreak.coerceAtLeast(1)).coerceAtMost(2000L)
                         scheduleNextRecognition(retryDelay)
                     }
                 }
@@ -1091,6 +1213,9 @@ class RemoteMicForegroundService : Service() {
 
             override fun onResults(results: Bundle?) {
                 isCurrentlyRecognizing = false
+                isStartingRecognition = false
+                isReadyForSpeechReceived = false
+                cancelReadinessWatchdog()
                 resetWatchdog()
                 pttFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
 
@@ -1176,7 +1301,8 @@ class RemoteMicForegroundService : Service() {
                     }
 
                     // 2. ONLY UPDATE UI AND TEXT PREVIEW - DO NOT EXECUTE COMMANDS FROM PARTIAL SPEECH!
-                    if (isManualPushToTalk || isWakeWordActiveWindow || isWakeDetected || settings.directCommandsEnabled) {
+                    val isDirectMediaPartial = settings.directCommandsEnabled && VoiceCommandEngine.matchMediaCommand(text) != null
+                    if (isManualPushToTalk || isWakeWordActiveWindow || isWakeDetected || isDirectMediaPartial) {
                         if (isManualPushToTalk && !ClientStateHolder.state.value.showWakeWordPopup) {
                             ClientStateHolder.showWakeWordPopup(isListening = true)
                         }
@@ -1205,12 +1331,20 @@ class RemoteMicForegroundService : Service() {
         // 🛡️ Anti-falso-positivo 1: letras de canciones / frases largas que INICIAN con la
         // palabra clave no son comandos ("musica es mi companion de viaje..."). Los comandos
         // reales tras la palabra clave son cortos (<= 8 palabras).
-        val wordCount = rawText.trim().split(Regex("\s+")).size
+        val wordCount = rawText.trim().split(Regex("\\s+")).size
         if (wordCount > 8) {
             Log.i(TAG, "ANTI_FP: Texto de ${wordCount} palabras tras la palabra clave: probable letra/frase, ignorado.")
             return
         }
-        // 🛡️ Anti-falso-positivo 2: periodo refractario de 8s (antes 1.8s) para que la
+
+        // 🛡️ Anti-falso-positivo 2: palabras fonéticamente similares pero ajenas (museo, mucho, mujer, etc.)
+        val norm = VoiceCommandEngine.normalize(rawText)
+        if (norm.split(" ").any { VoiceCommandEngine.isPhoneticallyDeceptiveWord(it) }) {
+            Log.i(TAG, "ANTI_FP: Palabra excluida detectada en texto instantáneo, ignorado.")
+            return
+        }
+
+        // 🛡️ Anti-falso-positivo 3: periodo refractario de 8s (antes 1.8s) para que la
         // propia musica con la palabra en la letra no reactive el micro del host en bucle.
         if (now - lastInstantHostMicTriggerTime < 8000L) {
             return
@@ -1286,11 +1420,20 @@ class RemoteMicForegroundService : Service() {
         // Si el ajuste opcional de activar micrófono del Host al instante está activo:
         // No procesamos, no transcribimos ni enviamos peticiones de búsqueda; solo enviamos "activa tu micrófono" al detectar la palabra clave.
         if (settings.wakeWordTriggersHostMicDirectly && !isManualPushToTalk) {
-            val wakeDetected = matches.any { candidate ->
-                VoiceCommandEngine.isWakeWordDetected(candidate, wakeWord)
+            val primaryRaw = matches.firstOrNull()?.trim() ?: ""
+            val isPrimaryDeceptive = VoiceCommandEngine.normalize(primaryRaw)
+                .split(" ").any { VoiceCommandEngine.isPhoneticallyDeceptiveWord(it) }
+
+            if (isPrimaryDeceptive) {
+                ClientStateHolder.setPartialText("")
+                scheduleNextRecognition(60L)
+                return
             }
+
+            val wakeDetected = VoiceCommandEngine.isWakeWordDetected(primaryRaw, wakeWord) ||
+                (matches.size > 1 && matches.take(2).any { VoiceCommandEngine.isWakeWordDetected(it, wakeWord) })
             if (wakeDetected) {
-                triggerInstantHostMicOnWakeWord(wakeWord, matches.first())
+                triggerInstantHostMicOnWakeWord(wakeWord, primaryRaw)
             } else {
                 ClientStateHolder.setPartialText("")
                 scheduleNextRecognition(60L)
@@ -1304,6 +1447,8 @@ class RemoteMicForegroundService : Service() {
         }
 
         val primaryCandidate = if (pickedCorrected.isNotBlank()) pickedCorrected else matches.first()
+        val isPrimaryDeceptive = VoiceCommandEngine.normalize(primaryCandidate)
+            .split(" ").any { VoiceCommandEngine.isPhoneticallyDeceptiveWord(it) }
 
         // 1. Precise candidate evaluation with bilingual phonetic fallback
         val finalResult: ParseResult
@@ -1328,8 +1473,8 @@ class RemoteMicForegroundService : Service() {
             // Standby: Evaluate primary candidate, fallback to bilingually corrected candidates if wake word is spoken
             var res = VoiceCommandEngine.parse(primaryCandidate, wakeWord, settings.directCommandsEnabled)
             var chosenText = primaryCandidate
-            if (res.command is VoiceCommand.None && matches.size > 1) {
-                for (candidate in matches) {
+            if (!isPrimaryDeceptive && res.command is VoiceCommand.None && matches.size > 1) {
+                for (candidate in matches.drop(1)) {
                     val candidateRes = VoiceCommandEngine.parse(candidate, wakeWord, settings.directCommandsEnabled)
                     if (candidateRes.command !is VoiceCommand.None) {
                         res = candidateRes
@@ -1343,6 +1488,28 @@ class RemoteMicForegroundService : Service() {
         }
 
         val command = finalResult.command
+
+        // 🛡️ PROTECCIÓN CONTRA REPRODUCCIÓN ACCIDENTAL DE CHARLAS:
+        // Si captó preguntas cotidianas ("¿qué hora es?", "¿dónde estás?", "¿cómo estás?")
+        // o conversación ambiental ("vamos a comer", "gracias"), respondemos de forma conversacional
+        // amigable y NUNCA arrancamos reproducciones aleatorias en YouTube.
+        if (command is VoiceCommand.ConversationalReply) {
+            cancelWakeWordWindow(revertToStandby = true)
+            ClientStateHolder.setPartialText("")
+            ClientStateHolder.setGeminiAiFeedback("💬 ${command.spokenResponse}")
+            ClientStateHolder.notifyCommandSuccess("💬 ${command.spokenResponse}")
+            ClientStateHolder.addLog("[Asistente] ${command.spokenResponse}")
+            ClientStateHolder.updateState {
+                it.copy(
+                    lastRecognizedText = bestRawText,
+                    micState = ClientMicState.LISTENING_STANDBY,
+                    statusMessage = command.spokenResponse
+                )
+            }
+            TtsSpeaker.speak(command.spokenResponse)
+            scheduleNextRecognition(350L)
+            return
+        }
 
         // Wake Word Only (e.g. user said "Música") -> Transition to AudioRecord & Whisper with full pre-roll & post-roll
         if (command is VoiceCommand.WakeWordOnly || (finalResult.matchedMasterWord && (command is VoiceCommand.None || command is VoiceCommand.WakeWordOnly))) {
@@ -1526,6 +1693,21 @@ class RemoteMicForegroundService : Service() {
     }
 
     private suspend fun dispatchCommandToHost(command: VoiceCommand, rawText: String, isFromManualPtt: Boolean = false) {
+        if (command is VoiceCommand.ConversationalReply) {
+            TtsSpeaker.speak(command.spokenResponse)
+            ClientStateHolder.setGeminiAiFeedback("💬 ${command.spokenResponse}")
+            ClientStateHolder.notifyCommandSuccess("💬 ${command.spokenResponse}")
+            ClientStateHolder.addLog("[Asistente] ${command.spokenResponse}")
+            ClientStateHolder.updateState {
+                it.copy(
+                    lastRecognizedText = rawText,
+                    micState = ClientMicState.LISTENING_STANDBY,
+                    statusMessage = command.spokenResponse
+                )
+            }
+            return
+        }
+
         try {
             val songQuery = when (command) {
                 is VoiceCommand.SearchAndPlay -> command.songQuery
@@ -1785,26 +1967,30 @@ class RemoteMicForegroundService : Service() {
                         geminiUsed = false
                         geminiReason += "; Gemini timed out or yielded no command, fallback to local"
                         val cleanQueryText = VoiceCommandEngine.cleanQuery(correctedText, settings.wakeWord)
-                        val isValidQuery = cleanQueryText.isNotBlank() && cleanQueryText.length >= 2 && !VoiceCommandEngine.isIncompleteOrNoise(cleanQueryText)
-                        finalCommand = if (parsed.command !is VoiceCommand.None) {
+                        val convMatch = ConversationalSpeechGuard.check(cleanQueryText)
+                            ?: ConversationalSpeechGuard.check(correctedText)
+                        finalCommand = if (convMatch != null) {
+                            VoiceCommand.ConversationalReply(convMatch.responseMessage, convMatch.category)
+                        } else if (parsed.command !is VoiceCommand.None) {
                             parsed.command
-                        } else if (isValidQuery) {
-                            VoiceCommand.SearchAndPlay(cleanQueryText)
                         } else {
-                            VoiceCommand.None
+                            val isValidQuery = cleanQueryText.isNotBlank() && cleanQueryText.length >= 2 && !VoiceCommandEngine.isIncompleteOrNoise(cleanQueryText)
+                            if (isValidQuery) VoiceCommand.SearchAndPlay(cleanQueryText) else VoiceCommand.None
                         }
                     }
                 } else {
                     geminiUsed = false
                     geminiReason = "Gemini not enabled or not configured; local resolution"
                     val cleanQueryText = VoiceCommandEngine.cleanQuery(correctedText, settings.wakeWord)
-                    val isValidQuery = cleanQueryText.isNotBlank() && cleanQueryText.length >= 2 && !VoiceCommandEngine.isIncompleteOrNoise(cleanQueryText)
-                    finalCommand = if (parsed.command !is VoiceCommand.None) {
+                    val convMatch = ConversationalSpeechGuard.check(cleanQueryText)
+                        ?: ConversationalSpeechGuard.check(correctedText)
+                    finalCommand = if (convMatch != null) {
+                        VoiceCommand.ConversationalReply(convMatch.responseMessage, convMatch.category)
+                    } else if (parsed.command !is VoiceCommand.None) {
                         parsed.command
-                    } else if (isValidQuery) {
-                        VoiceCommand.SearchAndPlay(cleanQueryText)
                     } else {
-                        VoiceCommand.None
+                        val isValidQuery = cleanQueryText.isNotBlank() && cleanQueryText.length >= 2 && !VoiceCommandEngine.isIncompleteOrNoise(cleanQueryText)
+                        if (isValidQuery) VoiceCommand.SearchAndPlay(cleanQueryText) else VoiceCommand.None
                     }
                 }
 
@@ -1822,8 +2008,20 @@ class RemoteMicForegroundService : Service() {
                 Log.i(TAG, "GEMINI_REASON: '$geminiReason'")
                 Log.i(TAG, "FINAL_COMMAND: ${finalCommand.toDisplayAction()}")
 
-                // 6. Dispatch command to host
-                if (finalCommand !is VoiceCommand.None) {
+                // 6. Dispatch command to host or provide conversational speech response
+                if (finalCommand is VoiceCommand.ConversationalReply) {
+                    TtsSpeaker.speak(finalCommand.spokenResponse)
+                    ClientStateHolder.setGeminiAiFeedback("💬 ${finalCommand.spokenResponse}")
+                    ClientStateHolder.notifyCommandSuccess("💬 ${finalCommand.spokenResponse}")
+                    ClientStateHolder.addLog("[Asistente] ${finalCommand.spokenResponse}")
+                    ClientStateHolder.updateState {
+                        it.copy(
+                            lastRecognizedText = correctedText,
+                            micState = ClientMicState.LISTENING_STANDBY,
+                            statusMessage = finalCommand.spokenResponse
+                        )
+                    }
+                } else if (finalCommand !is VoiceCommand.None) {
                     dispatchCommandToHost(finalCommand, correctedText)
                 }
             } catch (e: Exception) {
@@ -2037,7 +2235,12 @@ class RemoteMicForegroundService : Service() {
         isListeningLoopActive = false
         isManualPushToTalk = false
         isCurrentlyRecognizing = false
+        isStartingRecognition = false
         isWakeWordActiveWindow = false
+        isProcessingCommand = false
+        isReadyForSpeechReceived = false
+        pendingStartRunnable = null
+        cancelReadinessWatchdog()
         mainHandler.removeCallbacksAndMessages(null)
         engineHealthScheduled = false
 
@@ -2072,7 +2275,15 @@ class RemoteMicForegroundService : Service() {
     override fun onDestroy() {
         super.onDestroy()
         MeshNodeCoordinator.unregisterYieldListener()
-        stopListeningService()
+        cancelReadinessWatchdog()
+        mainHandler.removeCallbacksAndMessages(null)
+        try {
+            speechRecognizer?.setRecognitionListener(null)
+            speechRecognizer?.cancel()
+            speechRecognizer?.destroy()
+        } catch (_: Exception) {}
+        speechRecognizer = null
+        applyBeepSuppression(false)
         TtsSpeaker.shutdown()
         serviceScope.cancel()
     }
@@ -2093,9 +2304,21 @@ class RemoteMicForegroundService : Service() {
         const val ACTION_STOP_MANUAL_PTT = "com.example.voice.STOP_MANUAL_PTT"
         const val ACTION_CANCEL_MANUAL_PTT = "com.example.voice.CANCEL_MANUAL_PTT"
         const val ACTION_FORCE_REFRESH_ENGINE = "com.example.voice.FORCE_REFRESH_ENGINE"
+        const val ACTION_ENSURE_LISTENING = "com.example.voice.ENSURE_LISTENING"
 
         fun start(context: Context) {
             val intent = Intent(context, RemoteMicForegroundService::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        }
+
+        fun ensureListening(context: Context) {
+            val intent = Intent(context, RemoteMicForegroundService::class.java).apply {
+                action = ACTION_ENSURE_LISTENING
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)
             } else {

@@ -200,6 +200,7 @@ fun SearchMicClientApp(
     val clientSettings = remember { ClientSettings(context) }
 
     var showSettingsDialog by remember { mutableStateOf(false) }
+    var showQrDisplayDialog by remember { mutableStateOf(false) }
     var showGeminiAssistantSheet by remember { mutableStateOf(false) }
     var isNightModeActive by remember { mutableStateOf(false) }
     var manualNightModeOverride by remember { mutableStateOf<Boolean?>(null) }
@@ -658,7 +659,11 @@ fun SearchMicClientApp(
                             triggerHaptic(25)
                             showSettingsDialog = true
                         },
-                        onScanQr = handleScanQr
+                        onScanQr = handleScanQr,
+                        onShowQr = {
+                            triggerHaptic(30)
+                            showQrDisplayDialog = true
+                        }
                     )
                 }
 
@@ -858,6 +863,20 @@ fun SearchMicClientApp(
             com.example.voice.RemoteMicForegroundService.cancelManualPushToTalk(context)
         }
     )
+
+    // Persistent QR Code pairing dialog (guaranteed to never disappear on its own)
+    if (showQrDisplayDialog) {
+        val client = remember { RemoteClientHolder.getClient(context) }
+        QrDisplayPairingDialog(
+            settings = clientSettings,
+            nodeId = client.nodeId,
+            onDismiss = { showQrDisplayDialog = false },
+            onScanInstead = {
+                showQrDisplayDialog = false
+                handleScanQr()
+            }
+        )
+    }
 
     // Mantener la pantalla de la cola de reproducción abierta mientras el host reproduzca música
     var userDismissedSongTitle by remember { mutableStateOf<String?>(null) }

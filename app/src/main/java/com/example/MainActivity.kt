@@ -24,13 +24,47 @@ import com.example.receiver.ScheduledRebootManager
 import com.example.ui.SearchMicClientApp
 import com.example.ui.theme.MyApplicationTheme
 import com.example.ui.theme.ZenOledBlack
+import com.example.voice.ClientMicState
+import com.example.voice.ClientStateHolder
 import com.example.voice.RemoteMicForegroundService
 
 class MainActivity : ComponentActivity() {
+    private var pendingAutoStartRunnable: Runnable? = null
+    private var hasTriggeredLaunchStart = false
+
+    private fun triggerAutoStartIfConfigured() {
+        val settings = ClientSettings(this)
+        if (!settings.autoStartListeningOnLaunch || ClientStateHolder.userExplicitlyPaused) return
+        val hasAudio = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        if (!hasAudio) return
+
+        // If the listening service is already running, avoid restarting or interrupting it
+        if (ClientStateHolder.state.value.isServiceRunning) {
+            return
+        }
+
+        // Cancel previous pending launch runnable to prevent duplicate starts
+        pendingAutoStartRunnable?.let { window.decorView.removeCallbacks(it) }
+
+        val runnable = Runnable {
+            if (!isFinishing && !isDestroyed && !ClientStateHolder.userExplicitlyPaused) {
+                if (!ClientStateHolder.state.value.isServiceRunning) {
+                    hasTriggeredLaunchStart = true
+                    RemoteMicForegroundService.start(this)
+                }
+            }
+        }
+        pendingAutoStartRunnable = runnable
+        window.decorView.postDelayed(runnable, 400L)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         
+        // Reset manual pause on fresh app launch
+        ClientStateHolder.userExplicitlyPaused = false
+        hasTriggeredLaunchStart = false
+
         // Configure immersive full-screen edge-to-edge
         WindowCompat.setDecorFitsSystemWindows(window, false)
         hideSystemBars()
@@ -66,8 +100,13 @@ class MainActivity : ComponentActivity() {
                 val permissionLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.RequestMultiplePermissions()
                 ) { grants ->
-                    if (grants[Manifest.permission.RECORD_AUDIO] == true && settings.autoStartListeningOnLaunch) {
-                        RemoteMicForegroundService.start(this@MainActivity)
+                    val hasAudio = ContextCompat.checkSelfPermission(
+                        this@MainActivity,
+                        Manifest.permission.RECORD_AUDIO
+                    ) == PackageManager.PERMISSION_GRANTED
+                    val audioGranted = (grants[Manifest.permission.RECORD_AUDIO] == true) || hasAudio
+                    if (audioGranted) {
+                        triggerAutoStartIfConfigured()
                     }
                 }
 
@@ -84,8 +123,8 @@ class MainActivity : ComponentActivity() {
                     }
                     if (permissionsToRequest.isNotEmpty()) {
                         permissionLauncher.launch(permissionsToRequest.toTypedArray())
-                    } else if (settings.autoStartListeningOnLaunch) {
-                        RemoteMicForegroundService.start(this@MainActivity)
+                    } else {
+                        triggerAutoStartIfConfigured()
                     }
                 }
 
@@ -95,9 +134,28 @@ class MainActivity : ComponentActivity() {
                 ) {
                     SearchMicClientApp(
                         onStartService = {
+                            ClientStateHolder.userExplicitlyPaused = false
+                            ClientStateHolder.updateState {
+                                it.copy(
+                                    isServiceRunning = true,
+                                    micState = ClientMicState.LISTENING_STANDBY,
+                                    statusMessage = "🎤 Iniciando escucha..."
+                                )
+                            }
                             RemoteMicForegroundService.start(this@MainActivity)
                         },
                         onStopService = {
+                            ClientStateHolder.userExplicitlyPaused = true
+                            ClientStateHolder.updateState {
+                                it.copy(
+                                    isServiceRunning = false,
+                                    isPushToTalk = false,
+                                    rmsLevel = 0f,
+                                    partialText = "",
+                                    micState = ClientMicState.IDLE_DISCONNECTED,
+                                    statusMessage = "⏸️ Escucha en pausa (Toca el micrófono para activar)"
+                                )
+                            }
                             RemoteMicForegroundService.stop(this@MainActivity)
                         }
                     )
@@ -109,6 +167,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         hideSystemBars()
+        triggerAutoStartIfConfigured()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {

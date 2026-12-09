@@ -20,6 +20,7 @@ sealed class VoiceCommand {
     object PreviousTrack : VoiceCommand()
     object RepeatTrack : VoiceCommand()
     data class WakeWordOnly(val remainder: String) : VoiceCommand()
+    data class ConversationalReply(val spokenResponse: String, val category: String = "CONVERSATION") : VoiceCommand()
     object None : VoiceCommand()
 }
 
@@ -40,6 +41,7 @@ fun VoiceCommand.toIntentName(): String = when (this) {
     is VoiceCommand.SetVolume -> "VOLUME_SET"
     VoiceCommand.Mute -> "MUTE"
     is VoiceCommand.WakeWordOnly -> "WAKE_WORD_ONLY"
+    is VoiceCommand.ConversationalReply -> "CONVERSATIONAL_REPLY"
     VoiceCommand.None -> "UNKNOWN"
 }
 
@@ -214,17 +216,94 @@ object VoiceCommandEngine {
     )
 
     /**
-     * Determines whether the given spoken text contains the configured wake word or any of its greetings/variants at the start.
+     * Lista de exclusión de palabras en español fonéticamente similares pero ajenas a la palabra clave
+     * (evita falsos positivos con "musa", "museo", "músico", "muslo", "mucho", "mujer", etc.).
+     */
+    val PHONETIC_WAKE_WORD_EXCLUSIONS = setOf(
+        "musa", "musas",
+        "museo", "museos",
+        "musico", "musicos",
+        "muslo", "muslos",
+        "mucho", "mucha", "muchos", "muchas",
+        "mujer", "mujeres",
+        "mudo", "muda", "mudos", "mudas",
+        "muro", "muros",
+        "mutuo", "mutua", "mutuos", "mutuas",
+        "muesca", "muescas",
+        "mueca", "muecas",
+        "muselina",
+        "musgo",
+        "municipio", "municipios", "municipal", "municipales",
+        "multitud", "multitudes",
+        "multa", "multas",
+        "mundo", "mundos",
+        "muerte", "muertes", "muerto", "muerta", "muertos", "muertas",
+        "muestra", "muestras", "muestreo",
+        "mueble", "muebles",
+        "muelle", "muelles",
+        "mudar", "mudanza", "mudanzas",
+        "muela", "muelas",
+        "musarana", "musaranas",
+        "musculo", "musculos", "muscular", "musculares",
+        "musical", "musicales",
+        "musulman", "musulmana", "musulmanes",
+        "muscaria"
+    )
+
+    fun isPhoneticallyDeceptiveWord(word: String): Boolean {
+        val norm = normalize(word)
+        return PHONETIC_WAKE_WORD_EXCLUSIONS.contains(norm)
+    }
+
+    /**
+     * Determina si el texto hablado contiene unívocamente la palabra clave configurada o sus fórmulas
+     * de llamada ("oye música", "hey música", etc.), bloqueando rigurosamente similitudes fonéticas engañosas.
      */
     fun isWakeWordDetected(rawSpokenText: String, configuredMasterWord: String): Boolean {
         val normalizedText = normalize(rawSpokenText)
         val normalizedMaster = normalize(configuredMasterWord)
-        if (normalizedText.isBlank()) return false
+        if (normalizedText.isBlank() || normalizedMaster.isBlank()) return false
 
+        val tokens = normalizedText.split(" ").filter { it.isNotBlank() }
+        if (tokens.isEmpty()) return false
+
+        // 1. Bloqueo de similitud fonética engañosa para la palabra clave (ej: "música")
+        if (normalizedMaster == "musica" || normalizedMaster == "music" || normalizedMaster == "musiquita") {
+            val firstToken = tokens.first()
+            if (PHONETIC_WAKE_WORD_EXCLUSIONS.contains(firstToken)) {
+                return false
+            }
+
+            // Fórmulas de llamada de una palabra ("oye", "hey", "ok", "hola", etc.)
+            val greetings = setOf("oye", "hey", "ok", "hola", "ver", "activa", "activar", "bueno", "atencion", "disculpa")
+            if (greetings.contains(firstToken) && tokens.size > 1) {
+                val secondToken = tokens[1]
+                if (PHONETIC_WAKE_WORD_EXCLUSIONS.contains(secondToken)) {
+                    return false
+                }
+            }
+
+            // Fórmulas de llamada compuestas ("por favor ...", "a ver ...")
+            if (tokens.size >= 3 && tokens[0] == "por" && tokens[1] == "favor") {
+                if (PHONETIC_WAKE_WORD_EXCLUSIONS.contains(tokens[2])) {
+                    return false
+                }
+            }
+            if (tokens.size >= 3 && tokens[0] == "a" && tokens[1] == "ver") {
+                if (PHONETIC_WAKE_WORD_EXCLUSIONS.contains(tokens[2])) {
+                    return false
+                }
+            }
+        }
+
+        // 2. Coincidencia unívoca estricta con las variantes de la palabra maestra
         val sortedVariants = getWakeWordVariants(normalizedMaster)
         for (variant in sortedVariants) {
             if (variant.isNotBlank()) {
-                if (normalizedText == variant || normalizedText.startsWith("$variant ")) {
+                if (normalizedText == variant) {
+                    return true
+                }
+                if (normalizedText.startsWith("$variant ")) {
                     return true
                 }
             }
@@ -288,7 +367,10 @@ object VoiceCommandEngine {
             return ParseResult(VoiceCommand.None, false, rawSpokenText, "Texto vacío")
         }
 
-        // 1. If Direct Commands are allowed, check for media actions or explicit search phrases immediately
+        // 1. REQUISITO ESTRICTO: Si los comandos directos están activados, ÚNICAMENTE se permiten
+        // controles directos de reproducción (pausa, reanudar, volumen, siguiente, anterior, silencio).
+        // Se ELIMINÓ el atajo que activaba búsquedas con frases cotidianas que empezaban por "pon", "toca",
+        // "escucha" o "play" (frases como "pon la mesa", "ponte la chaqueta", "toca la puerta" o "play store").
         if (allowDirectCommands) {
             val directMediaCmd = matchMediaCommand(cleanFillers(normalizedText)) ?: matchMediaCommand(normalizedText)
             if (directMediaCmd != null) {
@@ -299,45 +381,10 @@ object VoiceCommandEngine {
                     description = directMediaCmd.toDisplayAction()
                 )
             }
-
-            // Check if user said an explicit search action without wake word: e.g. "pon Eminem", "reproduce Queen", "busca Coldplay"
-            for (prefix in SEARCH_PREFIXES) {
-                if (normalizedText.startsWith("$prefix ")) {
-                    val query = cleanQuery(normalizedText, configuredMasterWord)
-                    if (query.isNotBlank() && !isIncompleteOrNoise(query)) {
-                        return ParseResult(
-                            command = VoiceCommand.SearchAndPlay(query),
-                            matchedMasterWord = true,
-                            rawText = rawSpokenText,
-                            description = "Buscar y reproducir: '$query'"
-                        )
-                    }
-                }
-            }
         }
 
-        // 2. Identify Master / Wake Word (e.g. "música", "oye música", "hey música", "ok música", "por favor música")
-        val sortedVariants = getWakeWordVariants(normalizedMaster)
-
-        var containsMasterAtStart = false
-        var commandText = ""
-
-        for (variant in sortedVariants) {
-            if (variant.isNotBlank()) {
-                if (normalizedText == variant) {
-                    containsMasterAtStart = true
-                    commandText = ""
-                    break
-                } else if (normalizedText.startsWith("$variant ")) {
-                    containsMasterAtStart = true
-                    commandText = normalizedText.substring(variant.length).trim()
-                    break
-                }
-            }
-        }
-
-        // If the wake word was NOT spoken at the beginning, ignore this speech when direct commands is disabled
-        if (!containsMasterAtStart) {
+        // 2. Identificar la palabra clave unívoca al inicio (e.g. "música", "oye música", "hey música")
+        if (!isWakeWordDetected(rawSpokenText, configuredMasterWord)) {
             return ParseResult(
                 VoiceCommand.None,
                 matchedMasterWord = false,
@@ -346,7 +393,21 @@ object VoiceCommandEngine {
             )
         }
 
-        // If user said ONLY the master word (e.g. "Música", "Oye Música") -> Opens wake window
+        val sortedVariants = getWakeWordVariants(normalizedMaster)
+        var commandText = ""
+        for (variant in sortedVariants) {
+            if (variant.isNotBlank()) {
+                if (normalizedText == variant) {
+                    commandText = ""
+                    break
+                } else if (normalizedText.startsWith("$variant ")) {
+                    commandText = normalizedText.substring(variant.length).trim()
+                    break
+                }
+            }
+        }
+
+        // Si solo se dijo la palabra maestra (e.g. "Música", "Oye Música") -> Abre ventana de escucha
         if (commandText.isBlank()) {
             return ParseResult(
                 VoiceCommand.WakeWordOnly(""),
@@ -358,14 +419,41 @@ object VoiceCommandEngine {
 
         val cleanedTarget = cleanFillers(commandText)
 
-        // 3. Check Media Commands on extracted command text (e.g. "música pausa", "oye música siguiente", "música sube volumen")
+        // 3. Comprobar controles de reproducción en el comando (ej: "música pausa", "oye música siguiente")
         val mediaCmd = matchMediaCommand(cleanedTarget) ?: matchMediaCommand(commandText)
         if (mediaCmd != null) {
             return ParseResult(mediaCmd, true, rawSpokenText, mediaCmd.toDisplayAction())
         }
 
-        // 4. Extract clean song query for search and play (e.g. "música pon Queen", "oye música busca rock", "música eminem")
+        // 4. PROTECCIÓN CONTRA REPRODUCCIÓN ACCIDENTAL DE CHARLAS:
+        // Si captó preguntas cotidianas ("¿qué hora es?", "¿dónde estás?") o conversación ("vamos a comer", "gracias"),
+        // respondemos de forma conversacional en lugar de arrancar búsquedas aleatorias en YouTube.
+        val conversationMatch = ConversationalSpeechGuard.check(commandText) ?: ConversationalSpeechGuard.check(cleanedTarget)
+        if (conversationMatch != null) {
+            return ParseResult(
+                command = VoiceCommand.ConversationalReply(conversationMatch.responseMessage, conversationMatch.category),
+                matchedMasterWord = true,
+                rawText = rawSpokenText,
+                description = conversationMatch.responseMessage,
+                intent = "CONVERSATIONAL_REPLY",
+                isClearLocalCommand = true
+            )
+        }
+
+        // 5. Extraer consulta limpia de canción/artista para búsqueda y reproducción
         val cleanSongQuery = cleanQuery(commandText, configuredMasterWord)
+        val queryConvMatch = ConversationalSpeechGuard.check(cleanSongQuery)
+        if (queryConvMatch != null) {
+            return ParseResult(
+                command = VoiceCommand.ConversationalReply(queryConvMatch.responseMessage, queryConvMatch.category),
+                matchedMasterWord = true,
+                rawText = rawSpokenText,
+                description = queryConvMatch.responseMessage,
+                intent = "CONVERSATIONAL_REPLY",
+                isClearLocalCommand = true
+            )
+        }
+
         if (cleanSongQuery.isNotBlank() && cleanSongQuery.length >= 2 && !isIncompleteOrNoise(cleanSongQuery) && !isIncompleteOrNoise(commandText)) {
             return ParseResult(
                 VoiceCommand.SearchAndPlay(cleanSongQuery),
@@ -374,7 +462,7 @@ object VoiceCommandEngine {
                 "Buscar y reproducir: '$cleanSongQuery'"
             )
         } else {
-            // User spoke master word followed by ambiguous filler, incomplete verb or empty noise -> Open wake window to allow user to complete request
+            // Palabra maestra seguida de ruido o palabra vacía -> Mantener ventana abierta
             return ParseResult(
                 VoiceCommand.WakeWordOnly(""),
                 matchedMasterWord = true,
@@ -476,12 +564,38 @@ object VoiceCommandEngine {
             )
         }
 
-        // 2. Extract structured music entities and clean query
+        // 2. Protección contra reproducción accidental de charlas y preguntas cotidianas
+        val convMatch = ConversationalSpeechGuard.check(cleanedTarget, hasExplicitArtist = false)
+            ?: ConversationalSpeechGuard.check(normalizedText, hasExplicitArtist = false)
+        if (convMatch != null) {
+            return ParseResult(
+                command = VoiceCommand.ConversationalReply(convMatch.responseMessage, convMatch.category),
+                matchedMasterWord = true,
+                rawText = rawSpokenText,
+                description = convMatch.responseMessage,
+                intent = "CONVERSATIONAL_REPLY",
+                isClearLocalCommand = true
+            )
+        }
+
+        // 3. Extract structured music entities and clean query
         val parsed = MusicCommandParser.parse(rawSpokenText)
         val isConversational = MusicCommandParser.isComplexOrConversational(rawSpokenText)
 
-        // 3. Extract pure clean query (strips wake words, "música", prefixes like "pon", "de", etc.)
+        // 4. Extract pure clean query (strips wake words, "música", prefixes like "pon", "de", etc.)
         val cleanSongQuery = cleanQuery(normalizedText)
+        val queryConvMatch = ConversationalSpeechGuard.check(cleanSongQuery, hasExplicitArtist = parsed.artist != null)
+        if (queryConvMatch != null) {
+            return ParseResult(
+                command = VoiceCommand.ConversationalReply(queryConvMatch.responseMessage, queryConvMatch.category),
+                matchedMasterWord = true,
+                rawText = rawSpokenText,
+                description = queryConvMatch.responseMessage,
+                intent = "CONVERSATIONAL_REPLY",
+                isClearLocalCommand = true
+            )
+        }
+
         if (cleanSongQuery.isNotBlank() && cleanSongQuery.length >= 2 && !isIncompleteOrNoise(cleanSongQuery)) {
             return ParseResult(
                 command = VoiceCommand.SearchAndPlay(cleanSongQuery),
@@ -652,7 +766,7 @@ object VoiceCommandEngine {
         return null
     }
 
-    private fun matchMediaCommand(text: String): VoiceCommand? {
+    fun matchMediaCommand(text: String): VoiceCommand? {
         if (text.isBlank()) return null
 
         // 0. Specific Volume Level (1 to 15)
@@ -787,6 +901,7 @@ fun VoiceCommand.toDisplayAction(): String {
         is VoiceCommand.PreviousTrack -> "Anterior canción"
         is VoiceCommand.RepeatTrack -> "Repetir canción"
         is VoiceCommand.WakeWordOnly -> "Palabra maestra detectada"
+        is VoiceCommand.ConversationalReply -> spokenResponse
         is VoiceCommand.None -> "Ninguna acción"
     }
 }

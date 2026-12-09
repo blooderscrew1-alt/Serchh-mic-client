@@ -278,6 +278,7 @@ object BilingualSpeechCorrector {
         "casa", "vida", "amor", "corazon", "noche", "dia", "tarde", "manana", "tiempo",
         "pan", "vino", "agua", "cafe", "comida", "mesa", "puerta", "camino", "calle",
         "amigo", "hermano", "madre", "padre", "hijo", "hombre", "mujer", "chico", "chica",
+        "musa", "museo", "musico", "muslo", "mucho", "mudo", "muro", "mutuo", "muesca", "mueca", "muselina", "musgo",
         "reina", "rey", "princesa", "principe", "santo", "santa", "dios",
         "musica", "cancion", "canciones", "tema", "pista", "disco", "album", "sonido", "audio",
         "radio", "volumen", "tono", "ritmo", "letra", "voz", "bateria", "guitarra", "bajo",
